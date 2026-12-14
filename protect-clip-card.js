@@ -18,6 +18,8 @@ template.innerHTML = `
       border-radius:var(--ha-card-border-radius,22px); background:#101219; color:white }
     .frame:fullscreen { width:100%; height:100%; border-radius:0; background:black }
     .media, video, ha-camera-stream { width:100%; height:100%; display:block; object-fit:contain }
+    .media video { position:absolute; inset:0 }
+    .media video[aria-hidden] { opacity:0; pointer-events:none }
     .top, .datebar, .transport, .pill, .date, .notice { display:flex; align-items:center }
     .top { position:absolute; inset:4px 6px auto 12px; pointer-events:none }
     .top button { pointer-events:auto }
@@ -58,7 +60,14 @@ template.innerHTML = `
     .message button { padding:0 9px; color:var(--primary-color) }
     @media (hover:none) and (pointer:coarse) { .step { display:none } }
     @media (max-width:767px) and (orientation:portrait) {
-      .card { display:flex; flex-direction:column; min-height:calc(100svh - 190px - env(safe-area-inset-bottom)) }
+      .card {
+        display:flex; flex-direction:column;
+        /* The app header and the floating navigation use HA's insets, which can differ from Safari's. */
+        --section-gap:var(--ha-view-sections-row-gap,24px);
+        min-height:calc(100svh - var(--header-height,56px) - 2 * var(--section-gap) - 80px
+          - var(--safe-area-inset-top,env(safe-area-inset-top,0px))
+          - var(--safe-area-inset-bottom,env(safe-area-inset-bottom,0px)));
+      }
       .frame { margin-block:auto; flex-shrink:0 }
     }
     @media (orientation:landscape) and (max-height:500px) {
@@ -109,6 +118,7 @@ function elapsed(time) {
 }
 
 function buttonLabel(button, label, icon) {
+  if (button.getAttribute('aria-label') === label) return;
   button.setAttribute('aria-label', label);
   button.querySelector('ha-icon').setAttribute('icon', `mdi:${icon}`);
 }
@@ -131,6 +141,17 @@ async function videoBlob(response, progress) {
     },
   }));
   return new Response(stream, { headers: { 'Content-Type': 'video/mp4' } }).blob();
+}
+
+function releasePart(buffer) {
+  if (!buffer) return;
+  buffer.controller.abort();
+  if (!buffer.url) return;
+  buffer.video.pause();
+  buffer.video.remove();
+  buffer.video.removeAttribute('src');
+  buffer.video.load();
+  URL.revokeObjectURL(buffer.url);
 }
 
 class ProtectClipCard extends HTMLElement {
@@ -164,7 +185,9 @@ class ProtectClipCard extends HTMLElement {
     this.find('#live').onclick = () => this.showLive();
     this.find('#retry').onclick = () => this.selected ? this.playClip(this.selected, this.position || 0) : this.showLive();
     this.find('#replay').onclick = () => this.play();
-    this.find('#play').onclick = () => this.video.paused ? this.play() : this.video.pause();
+    this.find('#play').onclick = () => {
+      if (this.video) this.video.paused ? this.play() : this.video.pause();
+    };
     this.find('#seek').oninput = (e) => {
       this.seeking = true;
       this.find('#elapsed').textContent = elapsed(e.target.valueAsNumber);
@@ -244,20 +267,13 @@ class ProtectClipCard extends HTMLElement {
 
   clearPlayer(clip = null) {
     this.selection++;
-    this.download?.abort();
-    this.next = null;
+    releasePart(this.current);
+    releasePart(this.next);
+    this.current = this.next = this.video = null;
     this.seeking = false;
     this.position = 0;
     this.parts = null;
     this.selected = clip;
-    if (this.video) {
-      this.video.pause();
-      this.video.removeAttribute('src');
-      this.video.load();
-      this.video = null;
-    }
-    if (this.videoUrl) URL.revokeObjectURL(this.videoUrl);
-    this.videoUrl = null;
     this.stream = null;
     this.find('.media').replaceChildren();
     this.find('.transport').hidden = true;
@@ -346,82 +362,118 @@ class ProtectClipCard extends HTMLElement {
     }
   }
 
-  async fetchPart(part, signal, progress) {
+  queuePart(part, position) {
+    const buffer = { part, controller: new AbortController(), video: document.createElement('video') };
+    // An upcoming window may fail while the current one is still playing. Report it at that boundary.
+    buffer.ready = this.preparePart(buffer, position).then(() => {
+      buffer.loaded = true;
+    }, (error) => { buffer.error = error; });
+    return buffer;
+  }
+
+  async preparePart(buffer, position) {
+    const { part, video, controller: { signal } } = buffer;
     const response = await this._hass.fetchWithAuth(part.path, {
       signal, cache: 'no-store', redirect: 'error', mode: 'same-origin',
     });
-    return videoBlob(response, progress);
+    const blob = await videoBlob(response, (percent) => {
+      if (!signal.aborted && buffer === this.current) this.notice(`Loading clip… ${percent}%`);
+    });
+    signal.throwIfAborted();
+    video.playsInline = video.disableRemotePlayback = video.disablePictureInPicture = true;
+    video.muted = true;
+    video.preload = 'auto';
+    // WebKit defers the first rendered frame of a detached video until the handoff.
+    video.setAttribute('aria-hidden', 'true');
+    this.find('.media').append(video);
+    buffer.url = URL.createObjectURL(blob);
+    try {
+      await new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        video.onerror = () => reject(new Error('Cannot decode recording.'));
+        video.onloadedmetadata = () => {
+          if (!Number.isFinite(video.duration) || video.duration <= 0) {
+            reject(new Error('Invalid recording duration.'));
+            return;
+          }
+          // Protect exports from the preceding keyframe. The excess at the start overlaps the previous file.
+          buffer.trim = Math.max(0, video.duration - (part.end - part.offset));
+          const target = buffer.trim + position - part.offset;
+          if (target > 0) video.currentTime = Math.min(target, Math.max(0, video.duration - .01));
+        };
+        video.onloadeddata = video.onseeked = video.oncanplay = () => {
+          if (buffer.trim !== undefined && !video.seeking && video.readyState >= 2) resolve();
+        };
+        video.src = buffer.url;
+        video.load();
+      });
+    } finally {
+      video.onloadedmetadata = video.onloadeddata = video.onseeked = video.oncanplay = video.onerror = null;
+    }
   }
 
   seek(seconds) {
     this.seeking = false;
     if (!this.parts) return;
     const position = Math.min(seconds, this.parts.at(-1).end - .01);
-    if (this.video && position >= this.part.offset && position < this.part.end) {
-      this.video.currentTime = position - this.part.offset;
+    if (this.video && position >= this.current.part.offset && position < this.current.part.end) {
+      this.video.currentTime = this.current.trim + position - this.current.part.offset;
     } else this.showPart(position, this.video?.paused && !this.video.ended);
   }
 
   async showPart(position, paused = false) {
     const version = ++this.selection;
     const index = this.parts.findIndex((p) => p.end > position);
-    const part = this.part = this.parts[index];
+    const part = this.parts[index];
+    const next = this.parts[index + 1];
     this.position = position;
-    const ready = this.next?.part === part ? this.next.promise : null;
+    const advance = this.next?.part === part && position === part.offset;
+    releasePart(this.current);
+    if (!advance) releasePart(this.next);
+    this.video = null;
+    const current = this.current = advance ? this.next : this.queuePart(part, position);
     this.next = null;
-    if (!ready) {
-      this.download?.abort();
-      this.download = new AbortController();
-    }
-    const { signal } = this.download;
     const failed = () => {
       if (version === this.selection) this.notice('Clip unavailable.', true);
     };
-    this.video?.pause();
-    this.notice('Loading clip…');
+    if (!current.loaded) this.notice(advance ? 'Buffering…' : 'Loading clip…');
     try {
-      const blob = ready ? await ready : await this.fetchPart(part, signal, (value) => {
-        if (version === this.selection) this.notice(`Loading clip… ${value}%`);
-      });
+      await current.ready;
       if (version !== this.selection) return;
-      if (!blob) return failed();
-      if (this.videoUrl) URL.revokeObjectURL(this.videoUrl);
-      const video = this.video = document.createElement('video');
-      video.playsInline = true;
-      video.disableRemotePlayback = true;
-      video.disablePictureInPicture = true;
+      if (current.error) return failed();
+      if (next) {
+        this.next = this.queuePart(next, next.offset);
+        // Start with two decoded, correctly positioned windows, then stay one ahead.
+        if (!advance && !paused) {
+          this.notice('Buffering…');
+          await this.next.ready;
+          if (version !== this.selection) return;
+        }
+      }
+      const video = this.video = current.video;
       this.sound(this.muted);
       const seek = this.find('#seek');
       const duration = this.parts.at(-1).end;
-      const next = this.parts[index + 1];
       const update = () => {
         if (version !== this.selection || !Number.isFinite(video.duration)) return;
-        this.find('.transport').hidden = false;
-        this.find('#audio').disabled = false;
-        this.position = video.ended ? part.end : Math.min(part.end, part.offset + video.currentTime);
+        this.position = video.ended ? part.end : Math.min(part.end, part.offset + Math.max(0, video.currentTime - current.trim));
         if (!this.seeking) {
-          this.find('#elapsed').textContent = elapsed(this.position);
+          const label = this.find('#elapsed');
+          const value = elapsed(this.position);
+          if (label.textContent !== value) label.textContent = value;
           seek.value = this.position;
         }
         if (video.ended && !next) buttonLabel(this.find('#play'), 'Replay', 'replay');
         else if (video.paused) buttonLabel(this.find('#play'), 'Play', 'play');
         else buttonLabel(this.find('#play'), 'Pause', 'pause');
       };
+      this.find('.transport').hidden = false;
+      this.find('#audio').disabled = false;
       this.find('#duration').textContent = elapsed(duration);
       seek.max = duration;
       video.onplaying = () => {
         if (version !== this.selection) return;
         this.notice();
-        // Only one adjacent window of the selected recording is buffered. On failure, offer Retry at the boundary.
-        if (next && !this.next) {
-          this.next = { part: next, promise: this.fetchPart(next, signal, () => {}).catch(() => null) };
-        }
-        update();
-      };
-      video.onloadedmetadata = () => {
-        if (version !== this.selection) return;
-        if (position > part.offset) video.currentTime = position - part.offset;
-        if (paused) this.notice();
         update();
       };
       video.ontimeupdate = video.onpause = update;
@@ -435,9 +487,9 @@ class ProtectClipCard extends HTMLElement {
         if (version === this.selection) this.notice();
       };
       video.onerror = failed;
-      this.find('.media').replaceChildren(video);
-      this.videoUrl = URL.createObjectURL(blob);
-      video.src = this.videoUrl;
+      video.removeAttribute('aria-hidden');
+      this.notice();
+      update();
       if (!paused) this.play();
     } catch {
       failed();
