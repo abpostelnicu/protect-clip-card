@@ -16,7 +16,14 @@ template.innerHTML = `
     ha-icon { --mdc-icon-size:21px; flex-shrink:0 }
     .frame { position:relative; overflow:hidden; isolation:isolate; width:100%; aspect-ratio:16/9;
       border-radius:var(--ha-card-border-radius,22px); background:#101219; color:white }
-    .frame:fullscreen { width:100%; height:100%; border-radius:0; background:black }
+    .frame:is(:fullscreen,[popover]) { width:100%; height:100%; border-radius:0; background:black }
+    .frame[popover] { position:fixed; inset:0; margin:0; padding:0; border:0; height:100dvh; overscroll-behavior:contain }
+    .frame:is(:fullscreen,[popover]) :is(.top,.transport) {
+      margin-left:var(--safe-area-inset-left,env(safe-area-inset-left,0px));
+      margin-right:var(--safe-area-inset-right,env(safe-area-inset-right,0px));
+    }
+    .frame:is(:fullscreen,[popover]) .top { margin-top:var(--safe-area-inset-top,env(safe-area-inset-top,0px)) }
+    .frame:is(:fullscreen,[popover]) .transport { margin-bottom:var(--safe-area-inset-bottom,env(safe-area-inset-bottom,0px)) }
     .media, video, ha-camera-stream { width:100%; height:100%; display:block; object-fit:contain }
     .media video { position:absolute; inset:0 }
     .media video[aria-hidden] { opacity:0; pointer-events:none }
@@ -71,7 +78,7 @@ template.innerHTML = `
       .frame { margin-block:auto; flex-shrink:0 }
     }
     @media (orientation:landscape) and (max-height:500px) {
-      .frame:not(:fullscreen) { max-height:calc(100dvh - 222px); margin:auto; width:auto; min-height:135px }
+      .frame:not(:fullscreen,[popover]) { max-height:calc(100dvh - 222px); margin:auto; width:auto; min-height:135px }
       .datebar { margin-top:0 }
       .clip { flex-basis:88px }
     }
@@ -159,6 +166,7 @@ class ProtectClipCard extends HTMLElement {
     super();
     this.attachShadow({ mode: 'open' }).append(template.content.cloneNode(true));
     this.find = (sel) => this.shadowRoot.querySelector(sel);
+    this.frame = this.find('.frame');
     this.strip = this.find('.strip');
     this.date = this.find('#date');
     this.call = (msg) => this._hass.callWS(msg);
@@ -182,6 +190,14 @@ class ProtectClipCard extends HTMLElement {
     this.sync = this.sync.bind(this);
     this.find('#audio').onclick = () => this.sound(!this.muted);
     this.find('#expand').onclick = () => this.expand();
+    this.frame.addEventListener('fullscreenchange', () => this.updateExpandButton());
+    this.frame.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && this.frame.hasAttribute('popover')) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeClipOverlay();
+      }
+    });
     this.find('#live').onclick = () => this.showLive();
     this.find('#retry').onclick = () => this.selected ? this.playClip(this.selected, this.position || 0) : this.showLive();
     this.find('#replay').onclick = () => this.play();
@@ -267,6 +283,7 @@ class ProtectClipCard extends HTMLElement {
 
   clearPlayer(clip = null) {
     this.selection++;
+    if (!clip) this.closeClipOverlay();
     releasePart(this.current);
     releasePart(this.next);
     this.current = this.next = this.video = null;
@@ -301,15 +318,46 @@ class ProtectClipCard extends HTMLElement {
     buttonLabel(this.find('#audio'), muted ? 'Unmute' : 'Mute', muted ? 'volume-off' : 'volume-high');
   }
 
+  updateExpandButton() {
+    const expanded = this.frame.hasAttribute('popover') || this.shadowRoot.fullscreenElement === this.frame;
+    buttonLabel(this.find('#expand'), expanded ? 'Exit full screen' : 'Full screen', expanded ? 'fullscreen-exit' : 'fullscreen');
+  }
+
+  closeClipOverlay() {
+    this.frame.removeAttribute('popover');
+    this.updateExpandButton();
+  }
+
   async expand() {
-    const frame = this.find('.frame');
-    const video = this.video || this.stream?.videoElement;
+    const { frame, selected } = this;
+    if (frame.hasAttribute('popover')) return this.closeClipOverlay();
+    if (this.shadowRoot.fullscreenElement === frame) {
+      await document.exitFullscreen().catch(() => this.notice('Could not exit full screen.'));
+      return;
+    }
+    if (document.fullscreenEnabled && frame.requestFullscreen) {
+      try {
+        await frame.requestFullscreen();
+        return;
+      } catch (error) {
+        if (!(error instanceof TypeError || error instanceof DOMException)) throw error;
+        if (!this.isConnected || this.selected !== selected) return;
+      }
+    }
+    // WebKit's video-only fullscreen ends when that video is removed. A clip swaps videos every six
+    // seconds, so keep its existing frame in the browser's top layer, above the dashboard and tab bar.
+    const live = this.stream?.videoElement;
     try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else if (document.fullscreenEnabled) await frame.requestFullscreen();
-      else if (video?.webkitEnterFullscreen) video.webkitEnterFullscreen();
-      else throw new Error('Fullscreen unavailable');
-    } catch {
+      if (selected && frame.showPopover) {
+        frame.setAttribute('popover', 'manual');
+        frame.showPopover();
+        this.updateExpandButton();
+        this.find('#expand').focus({ preventScroll: true });
+      } else if (live?.webkitEnterFullscreen) live.webkitEnterFullscreen();
+      else this.notice('Full screen unavailable.');
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+      this.closeClipOverlay();
       this.notice('Full screen unavailable.');
     }
   }
