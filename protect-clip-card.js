@@ -1,0 +1,605 @@
+import { archive, cameras, clipParts, clips, days, resolveClip } from './media.js';
+
+const template = document.createElement('template');
+template.innerHTML = `
+  <style>
+    :host { display:block; min-width:0; color:var(--primary-text-color); font-family:system-ui,sans-serif }
+    * { box-sizing:border-box }
+    [hidden] { display:none !important }
+    .card { max-width:760px; margin:auto; padding-bottom:8px; font-variant-numeric:tabular-nums }
+    button, input { font:inherit; color:inherit; cursor:pointer; touch-action:manipulation }
+    button { min-width:44px; min-height:44px; border:0; padding:0; background:none; font-weight:600;
+      display:inline-flex; justify-content:center; align-items:center; gap:6px; border-radius:22px }
+    button:disabled { opacity:.5; cursor:default }
+    button:active:not(:disabled) { opacity:.68; transform:scale(.97) }
+    button:focus-visible, .date:focus-within { outline:3px solid var(--primary-color); outline-offset:1px }
+    ha-icon { --mdc-icon-size:21px; flex-shrink:0 }
+    .frame { position:relative; overflow:hidden; isolation:isolate; width:100%; aspect-ratio:16/9;
+      border-radius:var(--ha-card-border-radius,22px); background:#101219; color:white }
+    .frame:fullscreen { width:100%; height:100%; border-radius:0; background:black }
+    .media, video, ha-camera-stream { width:100%; height:100%; display:block; object-fit:contain }
+    .top, .datebar, .transport, .pill, .date, .notice { display:flex; align-items:center }
+    .top { position:absolute; inset:4px 6px auto 12px; pointer-events:none }
+    .top button { pointer-events:auto }
+    .top ha-icon, .pill, .transport, .notice { background:rgba(13,18,29,.74);
+      -webkit-backdrop-filter:blur(16px) saturate(145%); backdrop-filter:blur(16px) saturate(145%);
+      box-shadow:inset 0 0 0 1px #ffffff36; border-radius:24px }
+    .top ha-icon { padding:7px; --mdc-icon-size:18px }
+    .pill { min-height:29px; margin-right:auto; padding:3px 11px; gap:6px; font-size:.8rem;
+      font-weight:650; letter-spacing:.02em }
+    .pill.live::before, #live::before { content:""; height:8px; width:8px; background:#ff514d; border-radius:50% }
+    .notice { position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); padding:0 16px;
+      max-width:95%; min-height:44px; width:max-content; gap:10px; font-size:.9rem }
+    .transport { position:absolute; inset:auto 10px 9px; padding-right:14px; gap:7px; font-size:.79rem }
+    #seek { flex:1; min-width:0; height:44px; margin:0; accent-color:white }
+    .datebar { margin:9px 2px 0; gap:4px; font-weight:625 }
+    .date { position:relative; min-height:44px; border-radius:20px; font-size:1.08rem; letter-spacing:-.02em;
+      gap:6px; margin-right:auto; padding:0 5px }
+    .date input { position:absolute; inset:0; width:100%; height:100%; opacity:0 }
+    .date input::-webkit-calendar-picker-indicator { position:absolute; inset:0; width:100%; height:100% }
+    #live { font-size:.87rem; padding:0 15px; background:var(--primary-text-color); color:var(--primary-background-color) }
+    .strip { display:flex; align-items:flex-start; overflow-x:auto; overscroll-behavior-inline:contain;
+      gap:10px; scroll-snap-type:x proximity; scrollbar-width:none; padding:7px; scroll-padding:7px; min-height:78px }
+    .strip::-webkit-scrollbar { display:none }
+    .clip { position:relative; flex:0 0 clamp(88px,29%,116px); display:flex; flex-direction:column;
+      scroll-snap-align:start; border-radius:12px; font-size:.84rem; font-weight:550; letter-spacing:.01em }
+    .thumb { width:100%; aspect-ratio:16/9; border-radius:11px; overflow:hidden; background:#151c2a;
+      display:grid; place-items:center; color:white }
+    .thumb > * { grid-area:1/1; width:100%; height:100%; object-fit:cover }
+    .thumb ha-icon { height:auto }
+    .day { position:absolute; top:4px; left:4px; padding:2px 6px; border-radius:9px; background:#111b; color:white;
+      font-size:.7rem; font-weight:600 }
+    .clip[aria-pressed=true] { font-weight:700 }
+    .clip[aria-pressed=true] .thumb { outline:3px solid var(--primary-color); outline-offset:2px }
+    .clip[aria-pressed=true]::after { content:""; width:18px; height:3px; background:currentColor;
+      position:absolute; bottom:-6px; border-radius:3px }
+    .older { margin:auto 4px; flex-shrink:0; padding:4px 10px; font-size:.88rem }
+    .message { margin:auto 0; min-width:50%; font-size:.93rem }
+    .message button { padding:0 9px; color:var(--primary-color) }
+    @media (hover:none) and (pointer:coarse) { .step { display:none } }
+    @media (max-width:767px) and (orientation:portrait) {
+      .card { display:flex; flex-direction:column; min-height:calc(100svh - 190px - env(safe-area-inset-bottom)) }
+      .frame { margin-block:auto; flex-shrink:0 }
+    }
+    @media (orientation:landscape) and (max-height:500px) {
+      .frame:not(:fullscreen) { max-height:calc(100dvh - 222px); margin:auto; width:auto; min-height:135px }
+      .datebar { margin-top:0 }
+      .clip { flex-basis:88px }
+    }
+    @media (prefers-reduced-motion:reduce) { button:active:not(:disabled) { transform:none } }
+    @media (prefers-contrast:more), (prefers-reduced-transparency:reduce) {
+      .top ha-icon,.pill,.transport,.notice { background:#101218; box-shadow:inset 0 0 0 1px white; backdrop-filter:none }
+    }
+  </style>
+  <div class="card">
+    <div class="frame">
+      <div class="media"></div>
+      <div class="top">
+        <span class="pill" role="status"></span>
+        <button id="audio" aria-label="Unmute"><ha-icon icon="mdi:volume-off"></ha-icon></button>
+        <button id="expand" aria-label="Full screen"><ha-icon icon="mdi:fullscreen"></ha-icon></button>
+      </div>
+      <div class="notice" hidden><span role="status"></span><button id="retry" hidden>Retry</button><button id="replay" hidden>Replay</button></div>
+      <div class="transport" hidden>
+        <button id="play" aria-label="Play"><ha-icon icon="mdi:play"></ha-icon></button>
+        <span id="elapsed"></span><input type="range" min="0" step="0.1" id="seek" aria-label="Seek recording">
+        <span id="duration"></span>
+      </div>
+    </div>
+    <div class="datebar">
+      <label class="date"><ha-icon icon="mdi:calendar-month-outline"></ha-icon>
+        <span id="dateLabel">Today</span><ha-icon icon="mdi:chevron-down"></ha-icon>
+        <input id="date" type="date" aria-label="Recording date" disabled>
+      </label>
+      <button id="live" hidden>Go Live</button>
+      <button id="newer" class="step" aria-label="Newer clips"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
+      <button id="older" class="step" aria-label="Older clips"><ha-icon icon="mdi:chevron-right"></ha-icon></button>
+    </div>
+    <div class="strip" role="group" aria-label="Recordings, newest first"></div>
+  </div>`;
+
+function dateLabel(day, today) {
+  return day === today ? 'Today' : new Date(day).toLocaleDateString(undefined, {
+    day: 'numeric', month: 'short', year: day.slice(0, 4) === today.slice(0, 4) ? undefined : 'numeric', timeZone: 'UTC',
+  });
+}
+
+function elapsed(time) {
+  return `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}`;
+}
+
+function buttonLabel(button, label, icon) {
+  button.setAttribute('aria-label', label);
+  button.querySelector('ha-icon').setAttribute('icon', `mdi:${icon}`);
+}
+
+async function videoBlob(response, progress) {
+  if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== 'video/mp4') {
+    throw new Error('Unavailable clip');
+  }
+  const length = Number(response.headers.get('content-length'));
+  if (!length || !response.body?.pipeThrough || !window.TransformStream) return response.blob();
+  let bytes = 0;
+  let percent = -1;
+  const stream = response.body.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength;
+      const now = Math.min(100, Math.floor(100 * bytes / length));
+      if (now !== percent) progress(now);
+      percent = now;
+      controller.enqueue(chunk);
+    },
+  }));
+  return new Response(stream, { headers: { 'Content-Type': 'video/mp4' } }).blob();
+}
+
+class ProtectClipCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' }).append(template.content.cloneNode(true));
+    this.find = (sel) => this.shadowRoot.querySelector(sel);
+    this.strip = this.find('.strip');
+    this.date = this.find('#date');
+    this.call = (msg) => this._hass.callWS(msg);
+    this.visible = false;
+    this.active = false;
+    this.muted = true;
+    this.scan = 0;
+    this.selection = 0;
+    this.visibility = new IntersectionObserver(([entry]) => {
+      this.visible = entry.isIntersecting;
+      this.sync();
+    });
+    this.thumbs = new IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (isIntersecting && this.active && this.strip.contains(target)) {
+          this.thumbs.unobserve(target);
+          this.loadThumbnail(target);
+        }
+      }
+    }, { root: this.strip, rootMargin: '0px 110px' });
+    this.sync = this.sync.bind(this);
+    this.find('#audio').onclick = () => this.sound(!this.muted);
+    this.find('#expand').onclick = () => this.expand();
+    this.find('#live').onclick = () => this.showLive();
+    this.find('#retry').onclick = () => this.selected ? this.playClip(this.selected, this.position || 0) : this.showLive();
+    this.find('#replay').onclick = () => this.play();
+    this.find('#play').onclick = () => this.video.paused ? this.play() : this.video.pause();
+    this.find('#seek').oninput = (e) => {
+      this.seeking = true;
+      this.find('#elapsed').textContent = elapsed(e.target.valueAsNumber);
+    };
+    this.find('#seek').onchange = (e) => this.seek(e.target.valueAsNumber);
+    this.date.onchange = () => {
+      if (this.date.value && this.date.validity.valid) this.openDay(this.date.value);
+    };
+    this.find('#newer').onclick = () => this.strip.scrollBy(-this.strip.clientWidth * .8, 0);
+    this.find('#older').onclick = () => this.strip.scrollBy(this.strip.clientWidth * .8, 0);
+    this.strip.onscroll = () => this.loadOlderOnScroll();
+    this.strip.onkeydown = (e) => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+      e.preventDefault();
+      const next = e.key === 'ArrowLeft' ? e.target.previousElementSibling : e.target.nextElementSibling;
+      next?.focus();
+    };
+  }
+
+  setConfig(config) {
+    if (!/^camera\.\w+$/.test(config?.camera_entity)) throw new Error('A camera_entity is required.');
+    if (config.camera_entity === this.entity) return;
+    this.stop();
+    this.entity = config.camera_entity;
+    this.sync();
+  }
+
+  set hass(value) {
+    this._hass = value;
+    this.sync();
+    if (this.stream) this.stream.stateObj = value.states[this.entity];
+  }
+
+  connectedCallback() {
+    this.visibility.observe(this);
+    document.addEventListener('visibilitychange', this.sync);
+  }
+
+  disconnectedCallback() {
+    this.visibility.disconnect();
+    this.visible = false;
+    document.removeEventListener('visibilitychange', this.sync);
+    this.stop();
+  }
+
+  sync() {
+    if (!this.visible || document.hidden || !this.isConnected || !this._hass || !this.entity) {
+      if (this.active) this.stop();
+      return;
+    }
+    if (!this._hass.states[this.entity]) {
+      if (this.active) this.stop();
+      this.notice('Camera unavailable.');
+      return;
+    }
+    if (this.active) return;
+    this.active = true;
+    this.muted = true;
+    this.showLive();
+    this.openDay();
+    this.refresh = setInterval(() => {
+      // Do not move the filmstrip while someone is playing a clip or looking back.
+      if (!this.loading && !this.selected && !this.strip.scrollLeft && this.date.value === this.date.max &&
+          !this.shadowRoot.activeElement && this.lastDay === this.date.max) this.openDay();
+    }, 60000);
+  }
+
+  stop() {
+    this.active = false;
+    clearInterval(this.refresh);
+    this.resetStrip();
+    this.clearPlayer();
+    this.date.disabled = true;
+    this.source = null;
+    this.find('.pill').textContent = '';
+  }
+
+  clearPlayer(clip = null) {
+    this.selection++;
+    this.download?.abort();
+    this.next = null;
+    this.seeking = false;
+    this.position = 0;
+    this.parts = null;
+    this.selected = clip;
+    if (this.video) {
+      this.video.pause();
+      this.video.removeAttribute('src');
+      this.video.load();
+      this.video = null;
+    }
+    if (this.videoUrl) URL.revokeObjectURL(this.videoUrl);
+    this.videoUrl = null;
+    this.stream = null;
+    this.find('.media').replaceChildren();
+    this.find('.transport').hidden = true;
+    this.find('#live').hidden = !clip;
+    this.find('.pill').classList.remove('live');
+    this.find('#audio').disabled = true;
+    this.notice();
+    for (const button of this.strip.querySelectorAll('.clip')) {
+      button.setAttribute('aria-pressed', String(button.clip.id === clip?.id));
+    }
+  }
+
+  notice(message = '', retry = false, replay = false) {
+    this.find('.notice').hidden = !message && !replay;
+    this.find('.notice span').textContent = message;
+    this.find('#retry').hidden = !retry;
+    this.find('#replay').hidden = !replay;
+  }
+
+  sound(muted) {
+    this.muted = muted;
+    if (this.stream) this.stream.muted = muted;
+    const video = this.video || this.stream?.videoElement;
+    if (video) video.muted = muted;
+    buttonLabel(this.find('#audio'), muted ? 'Unmute' : 'Mute', muted ? 'volume-off' : 'volume-high');
+  }
+
+  async expand() {
+    const frame = this.find('.frame');
+    const video = this.video || this.stream?.videoElement;
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (document.fullscreenEnabled) await frame.requestFullscreen();
+      else if (video?.webkitEnterFullscreen) video.webkitEnterFullscreen();
+      else throw new Error('Fullscreen unavailable');
+    } catch {
+      this.notice('Full screen unavailable.');
+    }
+  }
+
+  async showLive() {
+    this.clearPlayer();
+    const version = this.selection;
+    const pill = this.find('.pill');
+    pill.textContent = 'Connecting…';
+    try {
+      // On direct navigation HA may not have loaded a picture card (and thus ha-camera-stream) yet.
+      if (!customElements.get('ha-camera-stream')) {
+        const helpers = await window.loadCardHelpers();
+        helpers.createCardElement({ type: 'picture-entity', entity: this.entity });
+        await customElements.whenDefined('ha-camera-stream');
+      }
+      if (version !== this.selection) return;
+      const stream = this.stream = document.createElement('ha-camera-stream');
+      stream.stateObj = this._hass.states[this.entity];
+      stream.fitMode = 'contain';
+      stream.aspectRatio = 16 / 9;
+      this.sound(this.muted);
+      stream.addEventListener('camera-stream-status-changed', ({ detail }) => {
+        if (version !== this.selection) return;
+        const failed = detail.unavailable || detail.disconnected;
+        const live = !failed && !detail.connecting && detail.type;
+        pill.textContent = failed ? 'Unavailable' : live ? 'LIVE' : 'Connecting…';
+        pill.classList.toggle('live', Boolean(live));
+        this.find('#audio').disabled = !live || !detail.hasAudio;
+        this.notice(failed ? 'Live video unavailable.' : '', failed);
+      });
+      this.find('.media').append(stream);
+    } catch {
+      this.notice('Live video unavailable.', true);
+    }
+  }
+
+  async playClip(clip, position = 0) {
+    this.clearPlayer(clip);
+    const version = this.selection;
+    this.find('.pill').textContent = `${dateLabel(clip.day, this.date.max)} · ${clip.clock}`;
+    this.notice('Loading clip…');
+    try {
+      const url = await resolveClip(this.call, this.source, clip, location.origin);
+      if (version !== this.selection) return;
+      this.parts = clipParts(url);
+      this.showPart(position);
+    } catch {
+      if (version === this.selection) this.notice('Clip unavailable.', true);
+    }
+  }
+
+  async fetchPart(part, signal, progress) {
+    const response = await this._hass.fetchWithAuth(part.path, {
+      signal, cache: 'no-store', redirect: 'error', mode: 'same-origin',
+    });
+    return videoBlob(response, progress);
+  }
+
+  seek(seconds) {
+    this.seeking = false;
+    if (!this.parts) return;
+    const position = Math.min(seconds, this.parts.at(-1).end - .01);
+    if (this.video && position >= this.part.offset && position < this.part.end) {
+      this.video.currentTime = position - this.part.offset;
+    } else this.showPart(position, this.video?.paused && !this.video.ended);
+  }
+
+  async showPart(position, paused = false) {
+    const version = ++this.selection;
+    const index = this.parts.findIndex((p) => p.end > position);
+    const part = this.part = this.parts[index];
+    this.position = position;
+    const ready = this.next?.part === part ? this.next.promise : null;
+    this.next = null;
+    if (!ready) {
+      this.download?.abort();
+      this.download = new AbortController();
+    }
+    const { signal } = this.download;
+    const failed = () => {
+      if (version === this.selection) this.notice('Clip unavailable.', true);
+    };
+    this.video?.pause();
+    this.notice('Loading clip…');
+    try {
+      const blob = ready ? await ready : await this.fetchPart(part, signal, (value) => {
+        if (version === this.selection) this.notice(`Loading clip… ${value}%`);
+      });
+      if (version !== this.selection) return;
+      if (!blob) return failed();
+      if (this.videoUrl) URL.revokeObjectURL(this.videoUrl);
+      const video = this.video = document.createElement('video');
+      video.playsInline = true;
+      video.disableRemotePlayback = true;
+      video.disablePictureInPicture = true;
+      this.sound(this.muted);
+      const seek = this.find('#seek');
+      const duration = this.parts.at(-1).end;
+      const next = this.parts[index + 1];
+      const update = () => {
+        if (version !== this.selection || !Number.isFinite(video.duration)) return;
+        this.find('.transport').hidden = false;
+        this.find('#audio').disabled = false;
+        this.position = video.ended ? part.end : Math.min(part.end, part.offset + video.currentTime);
+        if (!this.seeking) {
+          this.find('#elapsed').textContent = elapsed(this.position);
+          seek.value = this.position;
+        }
+        if (video.ended && !next) buttonLabel(this.find('#play'), 'Replay', 'replay');
+        else if (video.paused) buttonLabel(this.find('#play'), 'Play', 'play');
+        else buttonLabel(this.find('#play'), 'Pause', 'pause');
+      };
+      this.find('#duration').textContent = elapsed(duration);
+      seek.max = duration;
+      video.onplaying = () => {
+        if (version !== this.selection) return;
+        this.notice();
+        // Only one adjacent window of the selected recording is buffered. On failure, offer Retry at the boundary.
+        if (next && !this.next) {
+          this.next = { part: next, promise: this.fetchPart(next, signal, () => {}).catch(() => null) };
+        }
+        update();
+      };
+      video.onloadedmetadata = () => {
+        if (version !== this.selection) return;
+        if (position > part.offset) video.currentTime = position - part.offset;
+        if (paused) this.notice();
+        update();
+      };
+      video.ontimeupdate = video.onpause = update;
+      video.onended = () => {
+        if (version !== this.selection) return;
+        if (next) return this.showPart(next.offset);
+        this.notice('', false, true);
+        update();
+      };
+      video.onseeking = () => {
+        if (version === this.selection) this.notice();
+      };
+      video.onerror = failed;
+      this.find('.media').replaceChildren(video);
+      this.videoUrl = URL.createObjectURL(blob);
+      video.src = this.videoUrl;
+      if (!paused) this.play();
+    } catch {
+      failed();
+    }
+  }
+
+  async play() {
+    const video = this.video;
+    if (video.ended) return this.showPart(0);
+    try {
+      await video.play();
+    } catch (err) {
+      if (video !== this.video || err.name === 'AbortError') return;
+      if (err.name === 'NotAllowedError') {
+        this.notice();
+        this.find('.transport').hidden = false;
+        buttonLabel(this.find('#play'), 'Play', 'play');
+      } else this.notice('Clip unavailable.', true);
+    }
+  }
+
+  resetStrip() {
+    this.scan++;
+    this.thumbs.disconnect();
+    this.requests?.abort();
+    this.strip.replaceChildren();
+    this.strip.scrollLeft = 0;
+    this.shown = new Set();
+    this.lastDay = null;
+    this.loading = false;
+  }
+
+  async openDay(day) {
+    this.resetStrip();
+    const scan = this.scan;
+    this.requests = new AbortController();
+    this.loading = true;
+    this.message('Loading recordings…');
+    try {
+      if (!day || !this.source) {
+        const source = await archive(this.call, await cameras(this.call), this.entity);
+        if (scan !== this.scan) return;
+        if (!source.months.length) throw new Error('No archive');
+        const first = (await days(this.call, source, source.months[0]))[0];
+        const last = (await days(this.call, source, source.months.at(-1))).at(-1);
+        if (scan !== this.scan) return;
+        if (!first || !last) throw new Error('Unknown archive bounds');
+        this.source = source;
+        this.date.min = first;
+        this.date.max = last;
+        this.date.disabled = false;
+      }
+      this.date.value = day || this.date.max;
+      this.find('#dateLabel').textContent = dateLabel(this.date.value, this.date.max);
+      await this.appendDay(this.date.value);
+    } catch {
+      if (scan === this.scan) {
+        this.loading = false;
+        this.message('Recordings unavailable.', () => this.openDay(day));
+      }
+    }
+  }
+
+  message(text, retry) {
+    const message = document.createElement('div');
+    message.className = 'message';
+    message.setAttribute('role', 'status');
+    message.textContent = text;
+    if (retry) {
+      const button = document.createElement('button');
+      button.textContent = 'Retry';
+      button.onclick = retry;
+      message.append(button);
+    }
+    this.strip.replaceChildren(message);
+  }
+
+  async appendDay(day) {
+    const scan = this.scan;
+    this.loading = true;
+    const tail = this.find('.older');
+    if (tail) {
+      tail.disabled = true;
+      tail.textContent = 'Loading…';
+    }
+    try {
+      const items = await clips(this.call, this.source, day);
+      if (scan !== this.scan) return;
+      tail?.remove();
+      this.find('.message')?.remove();
+      if (!items.length && !this.lastDay) this.message('No recordings for this day.');
+      const fragment = document.createDocumentFragment();
+      for (const item of items) {
+        if (this.shown.has(item.id)) continue;
+        this.shown.add(item.id);
+        const button = document.createElement('button');
+        button.className = 'clip';
+        button.clip = item;
+        button.setAttribute('aria-label', `Play ${dateLabel(day, this.date.max)} ${item.clock}`);
+        button.setAttribute('aria-pressed', String(item.id === this.selected?.id));
+        button.innerHTML = '<span class="thumb"><ha-icon icon="mdi:play"></ha-icon></span>';
+        button.append(item.clock);
+        if (day !== this.date.value) {
+          const badge = document.createElement('span');
+          badge.className = 'day';
+          badge.textContent = dateLabel(day, this.date.max);
+          button.append(badge);
+        }
+        button.onclick = () => this.playClip(item);
+        fragment.append(button);
+        this.thumbs.observe(button);
+      }
+      this.lastDay = day;
+      if (day > this.date.min) {
+        const older = new Date(Date.parse(day) - 86400000).toISOString().slice(0, 10);
+        const next = document.createElement('button');
+        next.className = 'older';
+        next.textContent = `Older · ${dateLabel(older, this.date.max)}`;
+        next.onclick = () => this.appendDay(older);
+        fragment.append(next);
+      }
+      this.strip.append(fragment);
+    } catch (err) {
+      if (scan !== this.scan) return;
+      if (!tail) throw err;
+      tail.disabled = false;
+      tail.classList.add('retry');
+      tail.textContent = 'Older clips unavailable. Retry';
+    } finally {
+      if (scan === this.scan) this.loading = false;
+    }
+  }
+
+  loadOlderOnScroll() {
+    const { scrollLeft, scrollWidth, clientWidth } = this.strip;
+    if (!this.loading && scrollLeft > 0 && scrollWidth - scrollLeft - clientWidth < 50) {
+      this.find('.older:not(.retry)')?.click();
+    }
+  }
+
+  async loadThumbnail(button) {
+    const { signal } = this.requests;
+    try {
+      const response = await this._hass.fetchWithAuth(button.clip.thumbnail, { signal, cache: 'no-store' });
+      if (!response.ok) throw new Error('Missing image');
+      const blob = await response.blob();
+      if (signal.aborted || blob.type !== 'image/jpeg') return;
+      const img = new Image();
+      const url = URL.createObjectURL(blob);
+      img.alt = '';
+      img.src = url;
+      try {
+        await img.decode();
+        if (!signal.aborted) button.querySelector('.thumb').replaceChildren(img);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      // A missing JPEG must not make a playable video inaccessible.
+      if (!signal.aborted) button.title = 'Preview unavailable. Play recording.';
+    }
+  }
+}
+
+if (!customElements.get('protect-clip-card')) customElements.define('protect-clip-card', ProtectClipCard);
