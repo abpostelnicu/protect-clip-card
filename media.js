@@ -47,7 +47,7 @@ export async function archive(call, folders, entity) {
     const match = /:range:(\d{4}):(\d{1,2})$/.exec(folder.media_content_id);
     if (match) months.push(`${match[1]}-${two(match[2])}`);
   }
-  return { id, nvr, camera, kinds, primary, months: months.sort() };
+  return { id, nvr, camera, name: matches[0].title, kinds, primary, months: months.sort() };
 }
 
 export async function days(call, source, month) {
@@ -84,11 +84,20 @@ export async function clips(call, source, day) {
       matches.set(id, { id, day, clock, thumbnail: `${thumbnail}?width=256&height=144` });
     }
   }
-  return [...matches.values()].reverse().sort((a, b) => b.clock.localeCompare(a.clock));
+  const items = [...matches.values()].reverse().sort((a, b) => b.clock.localeCompare(a.clock));
+  // Different events can have the same displayed second. Never put their internal IDs in filenames.
+  let previous;
+  let ordinal = 0;
+  for (const item of items) {
+    if (item.clock !== previous) ordinal = 0;
+    item.ordinal = ++ordinal;
+    previous = item.clock;
+  }
+  return items;
 }
 
 export async function resolveClip(call, source, item, origin) {
-  if (EVENT.exec(item.id)?.[1] !== source.nvr) throw new MediaError('Unexpected clip source.');
+  if (!source?.nvr || !source.camera || EVENT.exec(item.id)?.[1] !== source.nvr) throw new MediaError('Unexpected clip source.');
   const media = await call({ type: 'media_source/resolve_media', media_content_id: item.id });
   const url = new URL(media.url, origin);
   const base = `/api/unifiprotect/video/${source.nvr}/${source.camera}/`;
@@ -99,8 +108,94 @@ export async function resolveClip(call, source, item, origin) {
   return url.pathname;
 }
 
-// The Protect proxy supports time windows, not byte ranges. Keep every request inside the resolved clip.
-export function clipParts(path) {
+export function recordingName(source, clip) {
+  const name = (source.name || '').normalize('NFKC').replace(/\s+High Resolution Channel$/i, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 48).replace(/^-+|-+$/g, '');
+  const camera = !name || /[0-9a-f]{12,}/i.test(name.replaceAll('-', '')) ? 'Camera' : name;
+  const suffix = clip.ordinal > 1 ? `-${clip.ordinal}` : '';
+  return `${camera}_${clip.day}_${clip.clock.replaceAll(':', '-')}${suffix}.mp4`;
+}
+
+const BUFFER_LIMIT = 192 * 1024 * 1024;
+
+async function fetchVideo(hass, path, signal, progress) {
+  signal.throwIfAborted();
+  const response = await hass.fetchWithAuth(path, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
+    cache: 'no-store', redirect: 'error', mode: 'same-origin',
+  });
+  if (response.status === 401 || response.status === 403) throw new MediaError('Access denied.');
+  if (response.status === 404 || response.status === 410) throw new MediaError('Recording expired or unavailable.');
+  if (response.status !== 200 || response.headers.get('content-type')?.split(';')[0] !== 'video/mp4' || !response.body) {
+    throw new MediaError('MP4 unavailable.');
+  }
+  const length = Number(response.headers.get('content-length'));
+  let bytes = 0;
+  const stream = response.body.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength;
+      if (bytes > BUFFER_LIMIT) throw new MediaError('File too large for this browser.');
+      if (length) progress(Math.min(1, bytes / length));
+      controller.enqueue(chunk);
+    },
+  }), { signal });
+  const blob = await new Response(stream).blob();
+  signal.throwIfAborted();
+  if (!bytes || bytes !== blob.size || bytes !== length || await blob.slice(4, 8).text() !== 'ftyp') {
+    throw new MediaError('Incomplete recording.');
+  }
+  return blob;
+}
+
+// A private WebKit session can advertise file storage without actually granting it.
+async function temporaryFile() {
+  if (!globalThis.navigator?.storage?.getDirectory || !globalThis.FileSystemFileHandle?.prototype.createWritable) return null;
+  let directory;
+  try {
+    directory = await navigator.storage.getDirectory();
+  } catch (error) {
+    if (['UnknownError', 'NotAllowedError', 'SecurityError', 'InvalidStateError'].includes(error.name)) return null;
+    throw error;
+  }
+  const key = `clip-${crypto.randomUUID()}.mp4`;
+  const handle = await directory.getFileHandle(key, { create: true });
+  return { handle, release: () => directory.removeEntry(key) };
+}
+
+export async function downloadRecording(hass, source, clip, origin, signal, progress) {
+  const path = await resolveClip((msg) => hass.callWS(msg), source, clip, origin);
+  signal.throwIfAborted();
+  const [from, to] = path.split('/').slice(-2).map(Date.parse);
+  const seconds = (to - from) / 1000;
+  if (!Number.isFinite(seconds) || seconds < 0) throw new MediaError('Invalid recording.');
+  const name = recordingName(source, clip);
+  const result = (blob, temp) => ({
+    file: new File([blob], name, { type: 'video/mp4' }), seconds, disk: Boolean(temp),
+    release: () => temp?.release(),
+  });
+  // A whole MP4 can stall over a remote connection. Keep the precise event export for short clips.
+  if (seconds <= 10) {
+    const [, nvr, event] = EVENT.exec(clip.id);
+    return result(await fetchVideo(hass, `/api/unifiprotect/video/${nvr}/${event}`, signal, progress));
+  }
+  const { remux } = await import('./remux.js');
+  signal.throwIfAborted();
+  const temp = seconds >= 30 ? await temporaryFile() : null;
+  const load = (part) => fetchVideo(hass, part.path, signal, (value) => {
+    progress((part.offset + (part.end - part.offset) * value) / seconds);
+  });
+  try {
+    const blob = await remux(clipParts(path, 1), load, temp?.handle, signal, BUFFER_LIMIT);
+    signal.throwIfAborted();
+    return result(blob, temp);
+  } catch (error) {
+    await temp?.release();
+    throw error;
+  }
+}
+
+// The proxy takes time windows, not byte ranges. Extra overlap is only for verifying download joins.
+export function clipParts(path, overlap = 0) {
   const [, base, from, to] = path.match(/^(.*\/)([^/]+)\/([^/]+)$/);
   const start = Date.parse(from);
   const end = Date.parse(to);
@@ -111,7 +206,7 @@ export function clipParts(path) {
     const until = Math.min(time + 6000, end);
     parts.push({
       offset: (time - start) / 1000, end: (until - start) / 1000,
-      path: `${base}${time === start ? from : stamp(time)}/${until === end ? to : stamp(until)}`,
+      path: `${base}${time === start ? from : stamp(Math.max(start, time - overlap * 1000))}/${until === end ? to : stamp(until)}`,
     });
   }
   return parts;

@@ -1,0 +1,15 @@
+{
+  "name": "protect-clip-card",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild protect-clip-card.js --bundle --format=esm --splitting --outdir=dist --minify --legal-comments=inline --target=es2022",
+    "test": "node --test remux.test.mjs"
+  },
+  "dependencies": {
+    "mediabunny": "1.66.5"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

@@ -1,4 +1,4 @@
-import { archive, cameras, clipParts, clips, days, resolveClip } from './media.js';
+import { archive, cameras, clipParts, clips, days, downloadRecording, MediaError, resolveClip } from './media.js';
 
 const template = document.createElement('template');
 template.innerHTML = `
@@ -30,11 +30,17 @@ template.innerHTML = `
     .top, .datebar, .transport, .pill, .date, .notice { display:flex; align-items:center }
     .top { position:absolute; inset:4px 6px auto 12px; pointer-events:none }
     .top button { pointer-events:auto }
+    #download { margin-inline:auto 0; font-size:.8rem; flex-shrink:0; max-width:36% }
+    #download span { padding:6px 9px; line-height:1.2; border-radius:20px; background:#0d121ddd;
+      box-shadow:inset 0 0 0 1px #ffffff36; color:white }
+    #download span:empty { display:none }
+    #download:disabled { opacity:1 }
+    .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
     .top ha-icon, .pill, .transport, .notice { background:rgba(13,18,29,.74);
       -webkit-backdrop-filter:blur(16px) saturate(145%); backdrop-filter:blur(16px) saturate(145%);
       box-shadow:inset 0 0 0 1px #ffffff36; border-radius:24px }
     .top ha-icon { padding:7px; --mdc-icon-size:18px }
-    .pill { min-height:29px; margin-right:auto; padding:3px 11px; gap:6px; font-size:.8rem;
+    .pill { min-height:29px; min-width:0; margin-right:auto; padding:3px 11px; gap:6px; font-size:.8rem;
       font-weight:650; letter-spacing:.02em }
     .pill.live::before, #live::before { content:""; height:8px; width:8px; background:#ff514d; border-radius:50% }
     .notice { position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); padding:0 16px;
@@ -92,6 +98,10 @@ template.innerHTML = `
       <div class="media"></div>
       <div class="top">
         <span class="pill" role="status"></span>
+        <button id="download" aria-label="Download recording" title="Download recording" hidden>
+          <ha-icon icon="mdi:tray-arrow-down"></ha-icon><span></span>
+        </button>
+        <span class="sr-only" id="download-status" role="status"></span>
         <button id="audio" aria-label="Unmute"><ha-icon icon="mdi:volume-off"></ha-icon></button>
         <button id="expand" aria-label="Full screen"><ha-icon icon="mdi:fullscreen"></ha-icon></button>
       </div>
@@ -161,6 +171,58 @@ function releasePart(buffer) {
   URL.revokeObjectURL(buffer.url);
 }
 
+// Verify the actual export, not one of the playing six-second buffers.
+async function checkRecording({ file, seconds }, signal) {
+  signal.throwIfAborted();
+  const video = document.createElement('video');
+  const url = URL.createObjectURL(file);
+  try {
+    await new Promise((resolve, reject) => {
+      const timeout = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+      timeout.addEventListener('abort', () => reject(timeout.reason), { once: true });
+      video.onloadedmetadata = () => {
+        if (video.videoWidth && Number.isFinite(video.duration) && video.duration > 0 && video.duration + 1 >= seconds) {
+          resolve();
+        } else reject(new MediaError('Incomplete recording.'));
+      };
+      video.onerror = () => reject(new MediaError('Cannot open recording.'));
+      video.muted = video.playsInline = true;
+      video.preload = 'metadata';
+      video.src = url;
+    });
+  } finally {
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function releaseExport(prepared) {
+  try {
+    await prepared?.release();
+  } catch (error) {
+    if (error.name !== 'NotFoundError') console.warn('Could not remove a temporary recording from browser storage.');
+  }
+}
+
+function browserDownload(prepared) {
+  const link = document.createElement('a');
+  if (!('download' in link)) throw new MediaError('Downloads unsupported.');
+  link.href = URL.createObjectURL(prepared.file);
+  link.download = prepared.file.name;
+  document.body.append(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    // A WebView's native download manager may open the file after the click returns.
+    setTimeout(() => {
+      URL.revokeObjectURL(link.href);
+      releaseExport(prepared);
+    }, 30000);
+  }
+}
+
 class ProtectClipCard extends HTMLElement {
   constructor() {
     super();
@@ -189,6 +251,14 @@ class ProtectClipCard extends HTMLElement {
     }, { root: this.strip, rootMargin: '0px 110px' });
     this.sync = this.sync.bind(this);
     this.find('#audio').onclick = () => this.sound(!this.muted);
+    this.download = this.find('#download');
+    this.download.onclick = (event) => {
+      if (event.detail > 1 && this.transfer && !this.transfer.method) return;
+      if (this.transfer?.presenting) return;
+      if (this.transfer?.method) this.saveRecording(this.transfer);
+      else if (this.transfer) this.cancelDownload();
+      else if (this.selected) this.startDownload();
+    };
     this.find('#expand').onclick = () => this.expand();
     this.frame.addEventListener('fullscreenchange', () => this.updateExpandButton());
     this.frame.addEventListener('keydown', (event) => {
@@ -250,6 +320,8 @@ class ProtectClipCard extends HTMLElement {
   }
 
   sync() {
+    // The iOS share sheet can temporarily hide the app. Don't tear down the player or its File.
+    if (this.transfer?.presenting && this.isConnected && (document.hidden || !this.visible)) return;
     if (!this.visible || document.hidden || !this.isConnected || !this._hass || !this.entity) {
       if (this.active) this.stop();
       return;
@@ -283,6 +355,8 @@ class ProtectClipCard extends HTMLElement {
 
   clearPlayer(clip = null) {
     this.selection++;
+    if (!clip || clip.id !== this.selected?.id) this.cancelDownload();
+    this.download.hidden = !clip;
     if (!clip) this.closeClipOverlay();
     releasePart(this.current);
     releasePart(this.next);
@@ -308,6 +382,110 @@ class ProtectClipCard extends HTMLElement {
     this.find('.notice span').textContent = message;
     this.find('#retry').hidden = !retry;
     this.find('#replay').hidden = !replay;
+  }
+
+  downloadLabel(text = '', label = 'Download recording', disabled = false) {
+    this.download.querySelector('ha-icon').hidden = Boolean(text);
+    this.download.querySelector('span').textContent = text;
+    this.download.title = label;
+    this.download.setAttribute('aria-label', label);
+    this.download.disabled = disabled;
+    const status = this.find('#download-status');
+    if (!text.endsWith('%') || text.endsWith(' 0%')) status.textContent = text ? label : '';
+  }
+
+  cancelDownload() {
+    const job = this.transfer;
+    this.transfer = null;
+    if (job) {
+      clearTimeout(job.expiry);
+      job.controller.abort();
+      if (!job.presenting) releaseExport(job.prepared);
+    }
+    this.downloadLabel();
+  }
+
+  async startDownload() {
+    // `selection` changes at every playback handoff. Only a new event should cancel an export.
+    const job = this.transfer = { controller: new AbortController() };
+    const { signal } = job.controller;
+    let percent = -1;
+    this.downloadLabel('Cancel', 'Cancel download');
+    try {
+      const result = await downloadRecording(this._hass, this.source, this.selected, location.origin, signal, (fraction) => {
+        const value = Math.min(99, Math.floor(100 * fraction));
+        if (job !== this.transfer || value === percent) return;
+        percent = value;
+        this.downloadLabel(`Cancel ${value}%`, `Cancel download · ${value}%`);
+      });
+      if (job !== this.transfer) return releaseExport(result);
+      job.prepared = result;
+      await checkRecording(result, signal);
+      if (job !== this.transfer) return;
+      const touch = matchMedia('(any-pointer: coarse)').matches;
+      if (touch && navigator.share && navigator.canShare?.({ files: [result.file] })) job.method = 'share';
+      else if (result.disk && window.showSaveFilePicker) job.method = 'picker';
+      else job.method = 'download';
+      if (touch || job.method === 'picker') this.offerRecording(job);
+      else await this.saveRecording(job);
+    } catch (error) {
+      if (job !== this.transfer) return;
+      this.cancelDownload();
+      if (error.name === 'QuotaExceededError') this.downloadLabel('Storage full', 'Not enough storage. Retry download');
+      else if (error.code === 'unauthorized' || error.message === 'Access denied.') this.downloadLabel('No access', 'Download access denied', true);
+      else if (error.code === 'resolve_media_failed' || error.message === 'Recording expired or unavailable.') {
+        this.downloadLabel('Unavailable', 'Recording expired or unavailable', true);
+      } else if (error.message === 'File too large for this browser.') {
+        this.downloadLabel('Too large', 'File too large for this browser. Try a desktop browser.', true);
+      } else this.downloadLabel('Retry', 'Download failed. Retry download');
+    }
+  }
+
+  offerRecording(job) {
+    const title = job.method === 'share' ? 'Save or Share' : 'Save File';
+    this.downloadLabel(title, title);
+    job.expiry = setTimeout(() => {
+      if (this.transfer === job) this.cancelDownload();
+    }, 5 * 60 * 1000);
+  }
+
+  async saveRecording(job) {
+    clearTimeout(job.expiry);
+    job.presenting = true;
+    this.downloadLabel('Saving…', 'Saving recording', true);
+    const { file } = job.prepared;
+    try {
+      // Both native dialogs must run directly from the user's tap, not after an asynchronous download.
+      if (job.method === 'share') {
+        await navigator.share({ files: [file] });
+      } else if (job.method === 'picker') {
+        const destination = await window.showSaveFilePicker({
+          suggestedName: file.name, types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4'] } }],
+        });
+        job.controller.signal.throwIfAborted();
+        await file.stream().pipeTo(await destination.createWritable(), { signal: job.controller.signal });
+      } else {
+        browserDownload(job.prepared);
+        job.prepared = null;
+      }
+    } catch (error) {
+      if (this.transfer !== job) return;
+      if (error.name !== 'AbortError' && job.method === 'download') {
+        this.downloadLabel('Retry', 'Could not start download. Retry');
+        return;
+      }
+      // A declined share isn't an instruction to download. Offer an explicit fallback on other errors.
+      job.presenting = false;
+      if (error.name !== 'AbortError') job.method = 'download';
+      this.offerRecording(job);
+      return;
+    } finally {
+      if (job.presenting) {
+        await releaseExport(job.prepared);
+        if (this.transfer === job) this.transfer = null;
+      }
+    }
+    if (!job.controller.signal.aborted) this.downloadLabel();
   }
 
   sound(muted) {
